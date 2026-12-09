@@ -76,6 +76,23 @@ each script is run. This file is what an agent needs on top of that.
     `brew` breaks Homebrew's prefix detection.
 - To check a Brewfile parses without installing anything:
   `brew bundle list --all --file <Brewfile>`
-- The Windows scripts can only be run on Windows. On a Mac, check them by reading
-  and parse-checking them.
+- The Windows scripts can only be run as a whole on Windows. On a Mac, parse-check
+  them, and test single sections: cut a section out of the script (from its
+  `Write-Host "Scanning ..."` line to the next `# ----` divider), define `Test-Cmd`
+  and `Add-AuditWarning`, and run it with fake `npm`, `wsl` or `winget` scripts on the
+  PATH. A fake `wsl` must write UTF-16LE (pipe through `iconv -t UTF-16LE`), as the
+  real one does.
+
+## Windows audit: things that have gone wrong before
+
+- Scan failures go through `Add-AuditWarning`. They are saved as `audit_warnings` in
+  the install list, which the installer shows before it starts, and the audit exits 1.
+- Some tools exit non-zero but still give usable output. Keep that output and add a
+  warning; don't throw it away:
+  - `npm list -g` exits 1 when it finds dependency problems
+  - `winget export` can fail after writing part of the list
+  - `wsl --list` exits non-zero when no distros are installed, which isn't a failure
+- winget can be disabled by Group Policy. The audit says so; only an administrator
+  can fix it.
+- Chocolatey 1.x needs `--local-only` to list local packages; 2.x doesn't accept it.
 - Write in the README's style: plain, direct, second person, short sentences.
