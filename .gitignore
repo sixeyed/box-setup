@@ -1,0 +1,5 @@
+# Audit output describes your machine. Share the JSON on purpose, never by commit.
+audit-output/
+
+.DS_Store
+Thumbs.db
