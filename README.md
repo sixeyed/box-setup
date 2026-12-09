@@ -102,6 +102,15 @@ packages, `pip --user` packages, WSL distros and Windows features. The report co
 everything the installer can't do: Store apps, Visual Studio workloads, .NET SDKs,
 portable tools, and programs in Add/Remove Programs that no package manager covers.
 When the audit isn't sure whether a program is covered, it lists it anyway.
+The install list also includes Visual Studio Code extensions when `code` is on
+the PATH. Install VS Code and make `code` available before restoring them.
+
+The audit uses WMI to list Windows features when the DISM query needs elevation.
+If a scan fails, both files say what's missing and the audit exits with code 1.
+Fix the reported problem and audit again before you rely on the install list.
+Scoop apps with failed installs are left out and reported. The installer also
+shows any warnings saved in the install list. If pip fails with `PYTHONPATH` set,
+the audit retries without it and reports the environment problem.
 
 | Parameter | Use |
 |---|---|

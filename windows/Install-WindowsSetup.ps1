@@ -13,11 +13,13 @@
       - Installs Scoop apps + buckets
       - Installs PowerShell modules (Install-Module installs only)
       - Installs global npm packages and pip --user packages
+      - Installs Visual Studio Code extensions
       - Provisions WSL distros (data NOT migrated)
       - Enables Windows Optional Features (admin required)
 
     Visual Studio, AppX/Store apps, portable tools and unmatched Add/Remove
     entries are listed for manual handling - see MANUAL-INSTALL-<date>.md.
+    Any incomplete-audit warnings in the install list are shown before installing.
 
     Chocolatey and Windows features need an elevated shell; the Scoop installer
     refuses to run in one. On a new machine run this twice: once as Administrator
@@ -35,6 +37,7 @@
 .PARAMETER SkipPSModules
 .PARAMETER SkipNpm
 .PARAMETER SkipPip
+.PARAMETER SkipVSCode
 .PARAMETER SkipWsl
 .PARAMETER SkipFeatures
 
@@ -58,6 +61,7 @@ param(
     [switch]$SkipPSModules,
     [switch]$SkipNpm,
     [switch]$SkipPip,
+    [switch]$SkipVSCode,
     [switch]$SkipWsl,
     [switch]$SkipFeatures
 )
@@ -88,6 +92,12 @@ Write-Host "✓ Install list loaded" -ForegroundColor Green
 Write-Host "  Audited on: $($installList.metadata.os_version)" -ForegroundColor Gray
 Write-Host "  Generated: $($installList.metadata.generated)" -ForegroundColor Gray
 Write-Host ""
+
+if ($installList.audit_warnings) {
+    Write-Host "⚠ This audit was incomplete:" -ForegroundColor Yellow
+    foreach ($warning in $installList.audit_warnings) { Write-Host "  - $warning" -ForegroundColor Yellow }
+    Write-Host ""
+}
 
 if ($DryRun) {
     Write-Host "=== DRY RUN MODE - No changes will be made ===" -ForegroundColor Magenta
@@ -199,14 +209,26 @@ if (-not $SkipChoco -and $installList.choco -and $installList.choco.Count -gt 0)
     if (-not (Test-Cmd choco)) {
         Write-Host "✗ choco not found - skipping" -ForegroundColor Red
     } else {
+        $chocoVersion = @(choco --version 2>&1)
+        if ($LASTEXITCODE -ne 0 -or ($chocoVersion -join ' ') -notmatch '^\s*(\d+)\.') {
+            Write-Host "✗ Cannot determine Chocolatey version - skipping" -ForegroundColor Red
+            $chocoListArgs = $null
+        } else {
+            $chocoListArgs = if ([int]$Matches[1] -lt 2) { @('--local-only', '--limit-output') } else { @('--limit-output') }
+        }
         foreach ($pkg in $installList.choco) {
+            if (-not $chocoListArgs) { break }
             Write-Host "  • $($pkg.id)" -ForegroundColor White
             if ($DryRun) {
                 Write-Host "    [DRY RUN] Would run: choco install $($pkg.id) -y" -ForegroundColor Magenta
                 continue
             }
 
-            $installed = choco list --limit-output 2>$null | Select-String -Pattern "^$([regex]::Escape($pkg.id))\|" -Quiet
+            $installed = choco list @chocoListArgs 2>$null | Select-String -Pattern "^$([regex]::Escape($pkg.id))\|" -Quiet
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "    ✗ Could not check installed Chocolatey packages (exit $LASTEXITCODE) - stopping this channel" -ForegroundColor Red
+                break
+            }
             if ($installed) {
                 Write-Host "    ✓ Already installed" -ForegroundColor Gray
             } else {
@@ -348,6 +370,37 @@ if (-not $SkipPip -and $installList.pip_user -and $installList.pip_user.Count -g
                     Write-Host "    ✓ Installed" -ForegroundColor Green
                 } else {
                     Write-Host "    ✗ Failed (exit $LASTEXITCODE)" -ForegroundColor Red
+                }
+            } catch {
+                Write-Host "    ✗ Error: $_" -ForegroundColor Red
+            }
+        }
+    }
+    Write-Host ""
+}
+
+# ---------------------------------------------------------------------------
+# Visual Studio Code extensions
+# ---------------------------------------------------------------------------
+if (-not $SkipVSCode -and $installList.vscode_extensions -and $installList.vscode_extensions.Count -gt 0) {
+    Write-Host "=== Installing Visual Studio Code Extensions ===" -ForegroundColor Cyan
+    Write-Host ""
+
+    if (-not (Test-Cmd code)) {
+        Write-Host "✗ code not found - install Visual Studio Code and add it to PATH first" -ForegroundColor Red
+    } else {
+        foreach ($extension in $installList.vscode_extensions) {
+            Write-Host "  • $extension" -ForegroundColor White
+            if ($DryRun) {
+                Write-Host "    [DRY RUN] Would run: code --install-extension $extension" -ForegroundColor Magenta
+                continue
+            }
+            try {
+                $output = @(code --install-extension $extension 2>&1)
+                if ($LASTEXITCODE -eq 0) {
+                    Write-Host "    ✓ Installed" -ForegroundColor Green
+                } else {
+                    Write-Host "    ✗ Failed (exit $LASTEXITCODE): $output" -ForegroundColor Red
                 }
             } catch {
                 Write-Host "    ✗ Error: $_" -ForegroundColor Red

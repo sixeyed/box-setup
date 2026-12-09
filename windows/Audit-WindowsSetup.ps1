@@ -13,6 +13,7 @@
       - WSL distros
       - PowerShell modules (Install-Module installs only)
       - .NET SDKs, global npm packages, pip user packages
+      - Visual Studio Code extensions
       - Visual Studio editions + workloads (via vswhere)
       - Windows Optional Features (enabled only)
       - Portable tools in a folder you name with -PortableFolder (optional)
@@ -22,6 +23,9 @@
       - install-list-<date>.json: what Install-WindowsSetup.ps1 installs. It holds
         no paths or machine names - this is the file you share.
       - MANUAL-INSTALL-<date>.md: what needs reinstalling by hand. Local report.
+
+    If a scan fails, both files identify what is missing and the script exits 1.
+    Windows features use WMI when the DISM query requires elevation.
 
 .PARAMETER OutputDir
     Directory for output files (default: audit-output beside this script)
@@ -128,6 +132,13 @@ function Get-NormalizedToken {
     return ($Value.ToLowerInvariant() -replace '[^a-z0-9]', '')
 }
 
+$auditWarnings = [System.Collections.Generic.List[string]]::new()
+function Add-AuditWarning {
+    param([string]$Message)
+    $auditWarnings.Add($Message)
+    Write-Host "  ✗ $Message" -ForegroundColor Red
+}
+
 # ---------------------------------------------------------------------------
 # winget
 # ---------------------------------------------------------------------------
@@ -136,10 +147,24 @@ $wingetPackages = @()
 if (Test-Cmd winget) {
     try {
         $wingetExport = New-TemporaryFile
-        winget export --output $wingetExport.FullName --accept-source-agreements --include-versions 2>&1 | Out-Null
-
-        if (Test-Path $wingetExport.FullName) {
+        $wingetOutput = @(winget export --output $wingetExport.FullName --accept-source-agreements --include-versions 2>&1)
+        $wingetExit = $LASTEXITCODE
+        # A failed export can still have written a usable list, so read it either way.
+        $exportJson = $null
+        if ((Get-Item -LiteralPath $wingetExport.FullName).Length -gt 0) {
             $exportJson = Get-Content -Path $wingetExport.FullName -Raw | ConvertFrom-Json
+        }
+        $hasList = $exportJson -and $exportJson.PSObject.Properties['Sources']
+        if ($wingetExit -ne 0) {
+            $reason = if (($wingetOutput -join ' ') -match 'Group Policy') {
+                ' Windows Package Manager is disabled by Group Policy; ask your administrator.'
+            } else { ' Check winget export and its sources, then run the audit again.' }
+            $kept = if ($hasList) { ' The packages it did export are in the list.' } else { '' }
+            Add-AuditWarning "winget export failed (exit $wingetExit).$kept$reason"
+        } elseif (-not $hasList) {
+            throw 'winget export did not produce a valid package list'
+        }
+        if ($hasList) {
             foreach ($source in $exportJson.Sources) {
                 foreach ($pkg in $source.Packages) {
                     $wingetPackages += [pscustomobject]@{
@@ -149,12 +174,13 @@ if (Test-Cmd winget) {
                     }
                 }
             }
-            Remove-Item $wingetExport.FullName -ErrorAction SilentlyContinue
+            Write-Host "  ✓ Found $($wingetPackages.Count) winget packages" -ForegroundColor Green
         }
     } catch {
-        Write-Host "  ✗ winget export failed: $_" -ForegroundColor Red
+        Add-AuditWarning 'winget export could not be read. Check winget and run the audit again.'
+    } finally {
+        if ($wingetExport) { Remove-Item -LiteralPath $wingetExport.FullName -ErrorAction SilentlyContinue }
     }
-    Write-Host "  ✓ Found $($wingetPackages.Count) winget packages" -ForegroundColor Green
 } else {
     Write-Host "  ⚠ winget not found - skipping" -ForegroundColor Yellow
 }
@@ -166,8 +192,12 @@ Write-Host "Scanning Chocolatey..." -ForegroundColor Yellow
 $chocoPackages = @()
 if (Test-Cmd choco) {
     try {
-        # 'choco list' on v2 shows local packages only; --limit-output yields "id|version"
-        $chocoOutput = choco list --limit-output 2>&1
+        $chocoVersion = @(choco --version 2>&1)
+        if ($LASTEXITCODE -ne 0 -or ($chocoVersion -join ' ') -notmatch '^\s*(\d+)\.') {
+            throw 'Cannot determine Chocolatey version'
+        }
+        $localArgs = @(if ([int]$Matches[1] -lt 2) { '--local-only' })
+        $chocoOutput = choco list @localArgs --limit-output 2>&1
         if ($LASTEXITCODE -eq 0) {
             foreach ($line in ($chocoOutput -split "`n" | Where-Object { $_ })) {
                 $parts = $line -split '\|'
@@ -178,13 +208,15 @@ if (Test-Cmd choco) {
                     }
                 }
             }
+            Write-Host "  ✓ Found $(@($chocoPackages | Where-Object { $_.id -ne 'chocolatey' }).Count) Chocolatey packages" -ForegroundColor Green
+        } else {
+            Add-AuditWarning "Chocolatey inventory failed (exit $LASTEXITCODE). Check choco list and run the audit again."
         }
     } catch {
-        Write-Host "  ✗ choco list failed: $_" -ForegroundColor Red
+        Add-AuditWarning 'Chocolatey inventory failed. Check choco and run the audit again.'
     }
     # Drop chocolatey itself - the install script bootstraps it
     $chocoPackages = $chocoPackages | Where-Object { $_.id -ne 'chocolatey' }
-    Write-Host "  ✓ Found $($chocoPackages.Count) Chocolatey packages" -ForegroundColor Green
 } else {
     Write-Host "  ⚠ choco not found - skipping" -ForegroundColor Yellow
 }
@@ -201,6 +233,12 @@ if (Test-Cmd scoop) {
             # scoop export emits JSON in newer versions; older versions emit plain text
             try {
                 $scoopExportRaw = $scoopOutput -join "`n" | ConvertFrom-Json
+                $failedApps = @($scoopExportRaw.apps | Where-Object { $_.Info -match 'install failed' })
+                if ($failedApps.Count) {
+                    $names = ($failedApps | ForEach-Object { $_.Name }) -join ', '
+                    $scoopExportRaw.apps = @($scoopExportRaw.apps | Where-Object { $_.Info -notmatch 'install failed' })
+                    Add-AuditWarning "Scoop reported failed installs ($names). They were excluded; repair or remove them and audit again."
+                }
                 $appCount = if ($scoopExportRaw.apps) { $scoopExportRaw.apps.Count } else { 0 }
                 Write-Host "  ✓ Found $appCount Scoop apps (JSON export)" -ForegroundColor Green
             } catch {
@@ -208,9 +246,11 @@ if (Test-Cmd scoop) {
                 $scoopExportRaw = @{ raw = $scoopOutput }
                 Write-Host "  ✓ Captured Scoop export (plain text)" -ForegroundColor Green
             }
+        } else {
+            Add-AuditWarning "Scoop export failed or was empty (exit $LASTEXITCODE). Check scoop and run the audit again."
         }
     } catch {
-        Write-Host "  ✗ scoop export failed: $_" -ForegroundColor Red
+        Add-AuditWarning 'Scoop export failed. Check scoop and run the audit again.'
     }
 } else {
     Write-Host "  ⚠ scoop not found - skipping" -ForegroundColor Yellow
@@ -223,7 +263,7 @@ Write-Host "Scanning AppX / Microsoft Store..." -ForegroundColor Yellow
 $appxPackages = @()
 if (Test-Cmd Get-AppxPackage) {
     try {
-        $appx = Get-AppxPackage -ErrorAction SilentlyContinue
+        $appx = Get-AppxPackage -ErrorAction Stop
         if (-not $IncludeSystemAppx) {
             $appx = $appx | Where-Object {
                 $_.SignatureKind -ne 'System' -and
@@ -232,7 +272,7 @@ if (Test-Cmd Get-AppxPackage) {
                 $_.Name -notmatch '^(Microsoft\.(WindowsStore|DesktopAppInstaller|VCLibs|UI\.Xaml|NET\.))'
             }
         }
-        foreach ($pkg in $appx) {
+        foreach ($pkg in ($appx | Sort-Object Name, Version -Unique)) {
             $appxPackages += [pscustomobject]@{
                 name              = $pkg.Name
                 packageFamilyName = $pkg.PackageFamilyName
@@ -242,7 +282,7 @@ if (Test-Cmd Get-AppxPackage) {
         }
         Write-Host "  ✓ Found $($appxPackages.Count) AppX packages (filtered)" -ForegroundColor Green
     } catch {
-        Write-Host "  ✗ Get-AppxPackage failed: $_" -ForegroundColor Red
+        Add-AuditWarning 'AppX inventory failed. Check Get-AppxPackage and run the audit again.'
     }
 } else {
     Write-Host "  ⚠ Get-AppxPackage not available - skipping" -ForegroundColor Yellow
@@ -262,6 +302,11 @@ if (Test-Cmd wsl) {
             $wslOutput = & wsl --list --verbose 2>&1
         } finally {
             [Console]::OutputEncoding = $prevEncoding
+        }
+        if ($LASTEXITCODE -ne 0) {
+            # With no distros installed, wsl --list exits non-zero.
+            if ((($wslOutput | Out-String) -replace "`0", '') -match 'no installed distributions') { $wslOutput = @() }
+            else { throw 'wsl --list failed' }
         }
 
         $lines = ($wslOutput | Out-String) -split "`r?`n" | Where-Object { $_.Trim() }
@@ -283,7 +328,7 @@ if (Test-Cmd wsl) {
         }
         Write-Host "  ✓ Found $($wslDistros.Count) WSL distros" -ForegroundColor Green
     } catch {
-        Write-Host "  ✗ wsl --list failed: $_" -ForegroundColor Red
+        Add-AuditWarning 'WSL inventory failed. Check wsl --list --verbose and run the audit again.'
     }
 } else {
     Write-Host "  ⚠ wsl not found - skipping" -ForegroundColor Yellow
@@ -295,7 +340,7 @@ if (Test-Cmd wsl) {
 Write-Host "Scanning PowerShell modules..." -ForegroundColor Yellow
 $psModules = @()
 try {
-    $modules = Get-InstalledModule -ErrorAction SilentlyContinue
+    $modules = Get-InstalledModule -ErrorAction Stop
     foreach ($m in $modules) {
         $psModules += [pscustomobject]@{
             name       = $m.Name
@@ -305,7 +350,7 @@ try {
     }
     Write-Host "  ✓ Found $($psModules.Count) installed PowerShell modules" -ForegroundColor Green
 } catch {
-    Write-Host "  ✗ Get-InstalledModule failed: $_" -ForegroundColor Red
+    Add-AuditWarning 'PowerShell module inventory failed. Check Get-InstalledModule and run the audit again.'
 }
 
 # ---------------------------------------------------------------------------
@@ -324,10 +369,10 @@ if (Test-Cmd dotnet) {
                     }
                 }
             }
-        }
-        Write-Host "  ✓ Found $($dotnetSdks.Count) .NET SDKs" -ForegroundColor Green
+            Write-Host "  ✓ Found $($dotnetSdks.Count) .NET SDKs" -ForegroundColor Green
+        } else { Add-AuditWarning ".NET SDK inventory failed (exit $LASTEXITCODE). Check dotnet --list-sdks." }
     } catch {
-        Write-Host "  ✗ dotnet --list-sdks failed: $_" -ForegroundColor Red
+        Add-AuditWarning '.NET SDK inventory failed. Check dotnet --list-sdks.'
     }
 } else {
     Write-Host "  ⚠ dotnet not found - skipping" -ForegroundColor Yellow
@@ -341,8 +386,14 @@ $npmPackages = @()
 if (Test-Cmd npm) {
     try {
         $npmJson = npm list -g --depth=0 --json 2>$null | Out-String
-        if ($npmJson) {
+        $npmExit = $LASTEXITCODE
+        # npm exits 1 when it finds dependency problems, but still prints the list.
+        if ($npmExit -ne 0 -and -not $npmJson.Trim()) { throw 'npm list failed' }
+        if ($npmJson.Trim()) {
             $npmData = $npmJson | ConvertFrom-Json
+            if ($npmExit -ne 0) {
+                Add-AuditWarning "npm reported problems with global packages (exit $npmExit). They are listed anyway; run npm list -g --depth=0 to see the problems."
+            }
             if ($npmData.dependencies) {
                 foreach ($prop in $npmData.dependencies.PSObject.Properties) {
                     $npmPackages += [pscustomobject]@{
@@ -354,7 +405,7 @@ if (Test-Cmd npm) {
         }
         Write-Host "  ✓ Found $($npmPackages.Count) global npm packages" -ForegroundColor Green
     } catch {
-        Write-Host "  ✗ npm list failed: $_" -ForegroundColor Red
+        Add-AuditWarning 'Global npm inventory failed. Check npm list -g --depth=0 and run the audit again.'
     }
 } else {
     Write-Host "  ⚠ npm not found - skipping" -ForegroundColor Yellow
@@ -369,6 +420,19 @@ $pipCmd = if (Test-Cmd pip) { 'pip' } elseif (Test-Cmd pip3) { 'pip3' } else { $
 if ($pipCmd) {
     try {
         $pipJson = & $pipCmd list --user --format json 2>$null | Out-String
+        if ($LASTEXITCODE -ne 0 -and $env:PYTHONPATH) {
+            $pythonPath = $env:PYTHONPATH
+            try {
+                Remove-Item Env:PYTHONPATH
+                $pipJson = & $pipCmd list --user --format json 2>$null | Out-String
+                if ($LASTEXITCODE -eq 0) {
+                    Add-AuditWarning 'pip failed with PYTHONPATH set. Its user packages were listed without PYTHONPATH; check your Python environment.'
+                }
+            } finally {
+                $env:PYTHONPATH = $pythonPath
+            }
+        }
+        if ($LASTEXITCODE -ne 0) { throw 'pip list failed' }
         if ($pipJson) {
             $pipData = $pipJson | ConvertFrom-Json
             foreach ($p in $pipData) {
@@ -380,10 +444,28 @@ if ($pipCmd) {
         }
         Write-Host "  ✓ Found $($pipPackages.Count) pip --user packages" -ForegroundColor Green
     } catch {
-        Write-Host "  ✗ pip list failed: $_" -ForegroundColor Red
+        Add-AuditWarning 'pip user inventory failed. Check pip list --user and run the audit again.'
     }
 } else {
     Write-Host "  ⚠ pip not found - skipping" -ForegroundColor Yellow
+}
+
+# ---------------------------------------------------------------------------
+# Visual Studio Code extensions
+# ---------------------------------------------------------------------------
+Write-Host "Scanning Visual Studio Code extensions..." -ForegroundColor Yellow
+$codeExtensions = @()
+if (Test-Cmd code) {
+    try {
+        $codeOutput = @(code --list-extensions 2>&1)
+        if ($LASTEXITCODE -ne 0) { throw 'code --list-extensions failed' }
+        $codeExtensions = @($codeOutput | Where-Object { $_ -is [string] -and $_.Trim() } | Sort-Object -Unique)
+        Write-Host "  ✓ Found $($codeExtensions.Count) Visual Studio Code extensions" -ForegroundColor Green
+    } catch {
+        Add-AuditWarning 'Visual Studio Code extension inventory failed. Check code --list-extensions and run the audit again.'
+    }
+} else {
+    Write-Host "  ⚠ code not found - skipping" -ForegroundColor Yellow
 }
 
 # ---------------------------------------------------------------------------
@@ -395,6 +477,7 @@ $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.e
 if (Test-Path $vswhere) {
     try {
         $vsJson = & $vswhere -all -prerelease -format json -include packages 2>$null | Out-String
+        if ($LASTEXITCODE -ne 0) { throw 'vswhere failed' }
         if ($vsJson) {
             $instances = $vsJson | ConvertFrom-Json
             foreach ($vs in $instances) {
@@ -415,7 +498,7 @@ if (Test-Path $vswhere) {
         }
         Write-Host "  ✓ Found $($vsInstalls.Count) Visual Studio installations" -ForegroundColor Green
     } catch {
-        Write-Host "  ✗ vswhere failed: $_" -ForegroundColor Red
+        Add-AuditWarning 'Visual Studio inventory failed. Check vswhere and run the audit again.'
     }
 } else {
     Write-Host "  ⚠ vswhere not found - skipping" -ForegroundColor Yellow
@@ -427,14 +510,23 @@ if (Test-Path $vswhere) {
 Write-Host "Scanning Windows Optional Features..." -ForegroundColor Yellow
 $windowsFeatures = @()
 try {
-    $features = Get-WindowsOptionalFeature -Online -ErrorAction SilentlyContinue |
+    $features = Get-WindowsOptionalFeature -Online -ErrorAction Stop |
         Where-Object { $_.State -eq 'Enabled' }
     foreach ($f in $features) {
         $windowsFeatures += $f.FeatureName
     }
     Write-Host "  ✓ Found $($windowsFeatures.Count) enabled Windows features" -ForegroundColor Green
 } catch {
-    Write-Host "  ✗ Get-WindowsOptionalFeature failed (admin required?): $_" -ForegroundColor Red
+    try {
+        $features = @(Get-CimInstance -ClassName Win32_OptionalFeature -ErrorAction Stop)
+        if (-not $features.Count -or @($features | Where-Object { $_.InstallState -notin 1, 2, 3 }).Count) {
+            throw 'Optional feature state is unavailable'
+        }
+        $windowsFeatures = @($features | Where-Object InstallState -eq 1 | ForEach-Object Name)
+        Write-Host "  ✓ Found $($windowsFeatures.Count) enabled Windows features (WMI)" -ForegroundColor Green
+    } catch {
+        Add-AuditWarning 'Windows features could not be inventoried. Run the audit in an elevated shell.'
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -521,7 +613,7 @@ if ($PortableFolder) {
         }
         Write-Host "  ✓ Found $($portableTools.Count) portable tools" -ForegroundColor Green
     } else {
-        Write-Host "  ⚠ $PortableFolder does not exist - skipping" -ForegroundColor Yellow
+        Add-AuditWarning 'The requested portable tools folder does not exist. Check -PortableFolder and audit again.'
     }
 }
 
@@ -621,17 +713,19 @@ $manifest = [ordered]@{
         generated  = (Get-Date -Format 'yyyy-MM-dd')
         os_version = [Environment]::OSVersion.VersionString
     }
+    audit_warnings     = @($auditWarnings)
     winget             = @($wingetPackages | Sort-Object id)
     choco              = @($chocoPackages | Sort-Object id)
     scoop              = $scoopForList
     powershell_modules = @($psModules | Sort-Object name)
     npm_global         = @($npmPackages | Sort-Object name)
     pip_user           = @($pipPackages | Sort-Object name)
+    vscode_extensions  = @($codeExtensions)
     wsl                = @($wslDistros | ForEach-Object { [ordered]@{ name = $_.name; version = $_.version; isDefault = $_.isDefault } })
     windows_features   = @($windowsFeatures | Sort-Object)
 }
 
-ConvertTo-ReviewableJson $manifest | Set-Content -Path $installListPath -Encoding UTF8
+ConvertTo-ReviewableJson $manifest | Set-Content -Path $installListPath -Encoding UTF8 -ErrorAction Stop
 Write-Host "  ✓ Saved to: $installListPath" -ForegroundColor Green
 
 # ---------------------------------------------------------------------------
@@ -645,10 +739,16 @@ $md = @"
 Generated: $timestamp
 
 The install script automates winget, Chocolatey, Scoop, WSL, PowerShell modules,
-global npm/pip packages, and Windows Optional Features. The items below need
-human attention on the new machine.
+global npm/pip packages, Visual Studio Code extensions, and Windows Optional
+Features. The items below need human attention on the new machine.
 
 "@
+
+if ($auditWarnings.Count) {
+    $md += "`n## Audit incomplete`n`n"
+    foreach ($warning in $auditWarnings) { $md += "- $warning`n" }
+    $md += "`n"
+}
 
 if ($manualAddRemove.Count -gt 0) {
     $md += @"
@@ -656,9 +756,8 @@ if ($manualAddRemove.Count -gt 0) {
 ## Add/Remove Programs (no package manager match)
 
 These were detected via the Windows uninstall registry but were not matched to
-winget, Chocolatey, Scoop, or AppX. They were almost certainly installed via a
-direct .msi/.exe download — check whether they're now available via a package
-manager before reinstalling.
+winget, Chocolatey, Scoop, or AppX. They may have been installed directly, or
+the audit may not have matched them. Check for a package before reinstalling.
 
 | Display Name | Publisher | Version |
 | --- | --- | --- |
@@ -675,7 +774,7 @@ manager before reinstalling.
 if ($portableTools.Count -gt 0) {
     $md += @"
 
-## Portable tools in $PortableFolder
+## Portable tools
 
 These tools have no installer or package manager. Copy the folder over from the
 old machine, or download each tool again from its release page.
@@ -752,14 +851,18 @@ back up files from each distro's home directory separately.
     }
 }
 
-Set-Content -Path $manualInstallPath -Value $md -Encoding UTF8
+Set-Content -Path $manualInstallPath -Value $md -Encoding UTF8 -ErrorAction Stop
 Write-Host "  ✓ Saved to: $manualInstallPath" -ForegroundColor Green
 
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 Write-Host ""
-Write-Host "=== Audit Complete ===" -ForegroundColor Cyan
+if ($auditWarnings.Count) {
+    Write-Host "=== Audit Incomplete ===" -ForegroundColor Yellow
+} else {
+    Write-Host "=== Audit Complete ===" -ForegroundColor Cyan
+}
 Write-Host ""
 Write-Host "Install list (share this): $installListPath" -ForegroundColor White
 Write-Host "Manual list (keep local):  $manualInstallPath" -ForegroundColor White
@@ -774,7 +877,13 @@ Write-Host "  PowerShell modules:     $($psModules.Count)" -ForegroundColor Gray
 Write-Host "  .NET SDKs:              $($dotnetSdks.Count)" -ForegroundColor Gray
 Write-Host "  npm global packages:    $($npmPackages.Count)" -ForegroundColor Gray
 Write-Host "  pip --user packages:    $($pipPackages.Count)" -ForegroundColor Gray
+Write-Host "  VS Code extensions:     $($codeExtensions.Count)" -ForegroundColor Gray
 Write-Host "  Visual Studio installs: $($vsInstalls.Count)" -ForegroundColor Gray
 Write-Host "  Windows features:       $($windowsFeatures.Count)" -ForegroundColor Gray
 Write-Host "  Portable tools:         $($portableTools.Count)" -ForegroundColor Gray
 Write-Host "  Manual Add/Remove:      $($manualAddRemove.Count)" -ForegroundColor Gray
+if ($auditWarnings.Count) {
+    Write-Host "`nAudit incomplete:" -ForegroundColor Red
+    foreach ($warning in $auditWarnings) { Write-Host "  - $warning" -ForegroundColor Yellow }
+    exit 1
+}
