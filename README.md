@@ -45,18 +45,35 @@ your remote URLs, private repositories included.
 
 ## macOS
 
-On the old Mac, with [Homebrew](https://brew.sh) and PowerShell installed
+On the old Mac, with [Homebrew](https://brew.sh) 7 or later and PowerShell installed
 (`brew install powershell mas`):
 
 ```bash
 pwsh mac/Audit-MacSetup.ps1
 ```
 
-The Brewfile starts from `brew bundle dump --describe`: taps, formulae, casks, App
-Store apps (through `mas`) and VS Code extensions, each with a description. The audit
-then looks at the apps you installed *without* Homebrew. If a cask installs an app
-with exactly the same name, that cask is added in a section of its own. Everything
-else goes in the report as a manual install.
+The Brewfile starts from `brew bundle dump`: taps, formulae, casks, App Store apps
+(through `mas`), VS Code extensions, and Go, Cargo, uv, npm and Krew packages, each
+with a description. The audit then looks at the apps you installed *without*
+Homebrew. If a cask installs that exact app, the cask is added in a section of its
+own. That means an app of exactly the same name or, for casks that run an installer
+package, one whose bundle ID or path the cask names. Everything else goes in the
+report as a manual install.
+
+The report starts with anything to sort out before you restore:
+
+- Packages Homebrew has disabled. They're commented out of the Brewfile, because
+  `brew bundle install` would fail on them. Deprecated ones stay in, with a note.
+- Packages that need a tool the Brewfile doesn't install, such as Cargo packages
+  when Rust came from rustup. Install the tool first, or delete those lines.
+
+`brew bundle dump` runs the package tools it finds on the PATH, such as uv, cargo,
+go and npm, to list their packages. If one is too old for the options brew passes,
+the audit carries on without that tool's packages. It writes both files anyway,
+lists what's missing at the top of each and on screen, and exits with code 1. Update
+the tool (for example `uv self update`) and audit again. To leave a tool's packages
+out on purpose, set brew's variable, for example `HOMEBREW_BUNDLE_DUMP_NO_UV=1`. The
+same goes for a missing `mas`.
 
 | Parameter | Use |
 |---|---|
